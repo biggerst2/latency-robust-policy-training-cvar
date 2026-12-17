@@ -1,0 +1,62 @@
+lrpt:
+  alpha_cvar: 0.7
+  lambda_kl: 0.05
+  lambda_unc: 0.05
+  temperature: 2.0
+  no_trade_reward: -0.05
+  hold_steps: 55
+  action_head_noise: 0.3
+
+scenarios:
+  delta_values: [0, 50, 100, 200]
+  kappa_values: [0, 1, 2]
+  w_values: [0.0, 0.5, 1.0]
+  use_group_dro: true
+  dro_step_size: 0.01
+  dro_weight_clip_min_factor: 0.1
+  dro_weight_clip_max_factor: 10.0
+
+training:
+  batch_size: 1024
+  lr: 1.0e-4
+  weight_decay: 0.01
+  max_epochs: 30
+  patience: 5
+  amp: true
+  gradient_clip: 1.0
+  scheduler: cosine_warmup
+  warmup_steps: 500
+  gumbel_tau_start: 2.0
+  gumbel_tau_end: 0.5
+  gumbel_tau_anneal_epochs: 15
+
+teacher:
+  input_dim: 152
+  seq_len: 256
+  d_model: 256
+  nhead: 8
+  num_layers: 6
+  dropout: 0.1
+  freeze_base: true
+  unfreeze_last_n_layers: 0
+
+student:
+  input_dim: 50
+  seq_len: 60
+  d_model: 64
+  alpha_kl: 0.7
+  beta_hard: 0.2
+  gamma_lrpt: 0.1
+
+gates:
+  min_net_per_trade_ticks: 0.10
+  min_cvar_09: -0.20
+  max_latency_drop_pct: 0.30
+  min_worst_session_pnl: 0.0
+  max_calibration_error: 0.10
+
+paper:
+  default_omega:
+    delta_ms: 100
+    kappa_ticks: 1
+    w_spread: 0.5

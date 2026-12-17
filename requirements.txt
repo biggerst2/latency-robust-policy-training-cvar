@@ -1,0 +1,11 @@
+numpy
+pandas
+pyarrow
+scipy
+torch>=2.0
+lightgbm
+pyyaml
+databento
+ib_insync
+sortedcontainers
+matplotlib

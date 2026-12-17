@@ -1,0 +1,60 @@
+LRPT Stress Backtest Gate Report
+==================================================
+
+Gate Result: FAIL
+  net/trade     = -47.3754 ticks (>+0.10)
+  CVaR_0.9      = -175.2086 ticks (>-0.20)
+  latency_drop  = 100.0% (<30%)
+  worst_scenario= -65.3282 ticks
+  calib_error   = 58.2% (<10%)
+  temperature   = 1.00
+
+Total trades: 143 / 1,001,868 samples (0.0% trade rate)
+Hold steps: 55
+Subsample: 1
+Temperature: 1.00
+Norm stats: from checkpoint
+
+Action distribution:
+  buy:            11 (0.0%)
+  sell:          132 (0.0%)
+  no_trade: 1,001,725 (100.0%)
+
+Per-Scenario Summary:
+--------------------------------------------------------------------------------
+  d0_k0_w0.0          : mean=-29.4470 total=-4210.9 win=19.6%
+  d0_k0_w0.5          : mean=-45.3841 total=-6489.9 win=16.8%
+  d0_k0_w1.0          : mean=-61.3212 total=-8768.9 win=13.3%
+  d0_k1_w0.0          : mean=-31.4470 total=-4496.9 win=14.7%
+  d0_k1_w0.5          : mean=-47.3841 total=-6775.9 win=13.3%
+  d0_k1_w1.0          : mean=-63.3212 total=-9054.9 win=9.8%
+  d0_k2_w0.0          : mean=-33.4470 total=-4782.9 win=11.2%
+  d0_k2_w0.5          : mean=-49.3841 total=-7061.9 win=9.1%
+  d0_k2_w1.0          : mean=-65.3212 total=-9340.9 win=8.4%
+  d100_k0_w0.0        : mean=-29.4540 total=-4211.9 win=19.6%
+  d100_k0_w0.5        : mean=-45.3911 total=-6490.9 win=16.8%
+  d100_k0_w1.0        : mean=-61.3282 total=-8769.9 win=13.3%
+  d100_k1_w0.0        : mean=-31.4540 total=-4497.9 win=14.7%
+  d100_k1_w0.5        : mean=-47.3911 total=-6776.9 win=13.3%
+  d100_k1_w1.0        : mean=-63.3282 total=-9055.9 win=9.8%
+  d100_k2_w0.0        : mean=-33.4540 total=-4783.9 win=11.2%
+  d100_k2_w0.5        : mean=-49.3911 total=-7062.9 win=9.8%
+  d100_k2_w1.0        : mean=-65.3282 total=-9341.9 win=7.7%
+  d200_k0_w0.0        : mean=-29.4051 total=-4204.9 win=21.0%
+  d200_k0_w0.5        : mean=-45.3422 total=-6483.9 win=18.9%
+  d200_k0_w1.0        : mean=-61.2792 total=-8762.9 win=13.3%
+  d200_k1_w0.0        : mean=-31.4051 total=-4490.9 win=13.3%
+  d200_k1_w0.5        : mean=-47.3422 total=-6769.9 win=13.3%
+  d200_k1_w1.0        : mean=-63.2792 total=-9048.9 win=11.2%
+  d200_k2_w0.0        : mean=-33.4051 total=-4776.9 win=11.9%
+  d200_k2_w0.5        : mean=-49.3422 total=-7055.9 win=9.1%
+  d200_k2_w1.0        : mean=-65.2792 total=-9334.9 win=8.4%
+  d50_k0_w0.0         : mean=-29.4470 total=-4210.9 win=19.6%
+  d50_k0_w0.5         : mean=-45.3841 total=-6489.9 win=16.8%
+  d50_k0_w1.0         : mean=-61.3212 total=-8768.9 win=13.3%
+  d50_k1_w0.0         : mean=-31.4470 total=-4496.9 win=14.7%
+  d50_k1_w0.5         : mean=-47.3841 total=-6775.9 win=13.3%
+  d50_k1_w1.0         : mean=-63.3212 total=-9054.9 win=9.8%
+  d50_k2_w0.0         : mean=-33.4470 total=-4782.9 win=11.2%
+  d50_k2_w0.5         : mean=-49.3841 total=-7061.9 win=9.1%
+  d50_k2_w1.0         : mean=-65.3212 total=-9340.9 win=8.4%

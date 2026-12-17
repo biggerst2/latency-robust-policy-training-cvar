@@ -1,0 +1,1186 @@
+#!/usr/bin/env python3
+"""
+NQ LGBM Live Server — NT8 Feed Mode
+=====================================
+
+Receives 100ms bar data from NT8 via TCP, computes 37 streaming features,
+runs LGBM inference, and sends entry/exit signals back to NT8.
+
+NO Databento subscription needed. NT8 is the sole data source.
+
+Architecture:
+  NT8 OnMarketData (tick-by-tick)
+  -> NT8 aggregates 100ms bars
+  -> TCP JSON to Python
+  -> StreamingFeatureEngine (37 features, identical to training)
+  -> LightGBM predict -> score
+  -> Trading decision
+  -> TCP JSON response to NT8
+  -> NT8 executes managed orders
+
+Usage:
+  # Live trading (NT8 sends bars via TCP):
+  python scripts/live/nq_lgbm_server.py --port 5555
+
+  # With custom threshold:
+  python scripts/live/nq_lgbm_server.py --port 5555 --threshold 0.07
+
+  # Backtest mode (uses existing .npz files, no TCP):
+  python scripts/live/nq_lgbm_server.py --backtest
+
+  # Backtest with specific threshold:
+  python scripts/live/nq_lgbm_server.py --backtest --threshold 0.07
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import math
+import os
+import socket
+import sys
+import threading
+import time as time_mod
+from collections import deque
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+import numpy as np
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO_ROOT))
+sys.path.insert(0, str(REPO_ROOT / "_bundle"))
+
+log = logging.getLogger("NQ_LGBM")
+
+# ===========================================================================
+# Constants (matching training pipeline exactly)
+# ===========================================================================
+TICK_SIZE = 0.25
+TICK_VALUE = 5.00
+PRICE_SCALE = 1_000_000_000  # Databento fixed-point encoding
+
+STRIDE = 100         # decision every 100 bars = 10 seconds
+NS_100MS = 100_000_000
+HOLD_BARS = 3600     # 6 minutes in 100ms bars
+COST_TICKS = 2.0     # round-trip cost in ticks
+
+# RTH window (UTC): 14:30 - 21:00 = 09:30 - 16:00 ET
+RTH_START_UTC_SECS = 14 * 3600 + 30 * 60   # 52200
+RTH_END_UTC_SECS = 21 * 3600               # 75600
+RTH_DURATION_SECS = RTH_END_UTC_SECS - RTH_START_UTC_SECS  # 23400
+N_RTH_BARS = 234000  # 6.5 hours * 10 bars/sec * 3600 sec/hr
+
+# L1 feature windows (in 100ms bars, matching l1_features.py)
+WIN_30S = 300
+WIN_60S = 600
+WIN_300S = 3000
+VPIN_WIN = 500
+Z_MIN_SAMPLES = 100
+
+# Max lookback needed for any feature (ofi_momentum uses 3000-bar window)
+MAX_LOOKBACK = 3001
+
+# The 22 L1-derivable derived feature names in alphabetical order
+DERIVED_NAMES = [
+    "flow_x_spread", "imb_300b", "imb_50b", "imb_x_mom300", "imb_x_mom60",
+    "log_ofi", "ofi_10b", "ofi_50b", "ofi_accel", "ofi_accel2",
+    "ofi_lag1", "ofi_lag2", "ofi_lag5", "ofi_momentum",
+    "ofi_roll_skew", "ofi_roll_std", "ofi_x_vol",
+    "rth_frac", "tod_cos", "tod_sin", "urgency", "vpin_x_vol",
+]
+
+# L1 base feature names (matching l1_features.py FEATURE_NAMES)
+L1_NAMES = [
+    "bbo_imbalance", "l1_ofi", "l1_ofi_30s", "l1_ofi_60s", "l1_ofi_300s",
+    "microprice", "spread_ticks", "trade_rate_30s", "volume_rate_30s",
+    "signed_flow_30s", "volatility_60s", "momentum_60s", "momentum_300s",
+    "depth_ratio", "vpin_proxy",
+]
+
+TCP_HOST = "127.0.0.1"
+TCP_PORT = 5555
+TCP_BUFFER = 16384
+
+
+# ===========================================================================
+# Rolling window helpers (O(1) amortized per update)
+# ===========================================================================
+class RollingSum:
+    """O(1) amortized rolling sum using a circular buffer."""
+    __slots__ = ("_buf", "_w", "_pos", "_count", "_sum")
+
+    def __init__(self, window: int):
+        self._w = window
+        self._buf = np.zeros(window, dtype=np.float64)
+        self._pos = 0
+        self._count = 0
+        self._sum = 0.0
+
+    def update(self, value: float) -> float:
+        if self._count >= self._w:
+            self._sum -= self._buf[self._pos]
+        self._buf[self._pos] = value
+        self._sum += value
+        self._pos = (self._pos + 1) % self._w
+        self._count += 1
+        return self._sum
+
+    @property
+    def value(self) -> float:
+        return self._sum
+
+    @property
+    def count(self) -> int:
+        return min(self._count, self._w)
+
+
+class RollingMeanVar:
+    """Rolling mean and variance using a circular buffer."""
+    __slots__ = ("_buf", "_w", "_pos", "_count", "_sum", "_sq_sum")
+
+    def __init__(self, window: int):
+        self._w = window
+        self._buf = np.zeros(window, dtype=np.float64)
+        self._pos = 0
+        self._count = 0
+        self._sum = 0.0
+        self._sq_sum = 0.0
+
+    def update(self, value: float):
+        if self._count >= self._w:
+            old = self._buf[self._pos]
+            self._sum -= old
+            self._sq_sum -= old * old
+        self._buf[self._pos] = value
+        self._sum += value
+        self._sq_sum += value * value
+        self._pos = (self._pos + 1) % self._w
+        self._count += 1
+
+    @property
+    def mean(self) -> float:
+        n = min(self._count, self._w)
+        return self._sum / n if n > 0 else 0.0
+
+    @property
+    def std(self) -> float:
+        n = min(self._count, self._w)
+        if n < 2:
+            return 0.0
+        m = self._sum / n
+        var = self._sq_sum / n - m * m
+        return math.sqrt(max(var, 0.0))
+
+    @property
+    def count(self) -> int:
+        return min(self._count, self._w)
+
+
+# ===========================================================================
+# StreamingFeatureEngine
+# ===========================================================================
+class StreamingFeatureEngine:
+    """
+    Computes 37 LGBM student features identically to the training pipeline,
+    but in O(1) streaming mode (no reprocessing of full session history).
+
+    Maintains:
+      - Circular buffers for rolling windows (last 3001 bars of raw data)
+      - O(1) rolling sums for each window size
+      - Expanding-window z-score running statistics (15 features)
+      - Z-scored L1 feature history (last 3001 bars for derived features)
+    """
+
+    def __init__(self):
+        # --- Raw data circular buffer (last MAX_LOOKBACK bars) ---
+        self._bid_sz = deque(maxlen=MAX_LOOKBACK)
+        self._ask_sz = deque(maxlen=MAX_LOOKBACK)
+        self._bid_px = deque(maxlen=MAX_LOOKBACK)
+        self._ask_px = deque(maxlen=MAX_LOOKBACK)
+        self._mid = deque(maxlen=MAX_LOOKBACK)
+        self._trade_count = deque(maxlen=MAX_LOOKBACK)
+        self._buy_vol = deque(maxlen=MAX_LOOKBACK)
+        self._sell_vol = deque(maxlen=MAX_LOOKBACK)
+        self._total_vol = deque(maxlen=MAX_LOOKBACK)
+        self._bar_ts = deque(maxlen=MAX_LOOKBACK)
+
+        # Pre-computed per-bar values
+        self._ofi = deque(maxlen=MAX_LOOKBACK)       # delta(bid_sz) - delta(ask_sz)
+        self._returns = deque(maxlen=MAX_LOOKBACK)    # log returns
+        self._signed_vol = deque(maxlen=MAX_LOOKBACK) # buy - sell
+        self._abs_imb = deque(maxlen=MAX_LOOKBACK)    # |buy - sell|
+        self._raw_imb = deque(maxlen=MAX_LOOKBACK)    # (bid-ask)/(bid+ask) RAW
+
+        # Z-scored L1 feature history (for derived features that use z-scored L1)
+        self._z_l1_ofi = deque(maxlen=MAX_LOOKBACK)
+        self._z_l1_current = np.zeros(15, dtype=np.float32)
+
+        # --- O(1) rolling sums for L1 features ---
+        self._rs_ofi_30s = RollingSum(WIN_30S)
+        self._rs_ofi_60s = RollingSum(WIN_60S)
+        self._rs_ofi_300s = RollingSum(WIN_300S)
+        self._rs_tc_30s = RollingSum(WIN_30S)
+        self._rs_tvol_30s = RollingSum(WIN_30S)
+        self._rs_svol_30s = RollingSum(WIN_30S)
+        self._rs_absimb_500 = RollingSum(VPIN_WIN)
+        self._rs_tvol_500 = RollingSum(VPIN_WIN)
+        self._rv_vol_60s = RollingMeanVar(WIN_60S)  # for std(returns)
+
+        # --- Expanding z-score state (15 L1 features) ---
+        self._zs_sum = np.zeros(15, dtype=np.float64)
+        self._zs_sq = np.zeros(15, dtype=np.float64)
+        self._zs_count = 0
+
+        # --- Session state ---
+        self.n_bars = 0  # total bars this session
+        self._ready = False  # True after Z_MIN_SAMPLES bars
+
+    def reset_session(self):
+        """Reset all state for new session."""
+        self.__init__()
+
+    def add_bar(
+        self,
+        bid_px: float, ask_px: float,
+        bid_sz: float, ask_sz: float,
+        buy_vol: float, sell_vol: float,
+        trade_count: float, bar_ts: int,
+    ):
+        """
+        Add one 100ms bar. Call this every 100ms during RTH.
+        After adding, call compute_features() at stride points.
+        """
+        mid = (bid_px + ask_px) / 2.0
+        total_vol = buy_vol + sell_vol
+
+        # --- Pre-computed values ---
+        if self.n_bars > 0:
+            ofi = (bid_sz - self._bid_sz[-1]) - (ask_sz - self._ask_sz[-1])
+        else:
+            ofi = 0.0
+
+        if self.n_bars > 0 and mid > 0 and self._mid[-1] > 0:
+            ret = math.log(mid / self._mid[-1])
+        else:
+            ret = 0.0
+
+        denom = bid_sz + ask_sz
+        safe_denom = denom if denom > 0 else 1.0
+        raw_imb = (bid_sz - ask_sz) / safe_denom
+
+        # --- Append to circular buffers ---
+        self._bid_sz.append(float(bid_sz))
+        self._ask_sz.append(float(ask_sz))
+        self._bid_px.append(bid_px)
+        self._ask_px.append(ask_px)
+        self._mid.append(mid)
+        self._trade_count.append(float(trade_count))
+        self._buy_vol.append(buy_vol)
+        self._sell_vol.append(sell_vol)
+        self._total_vol.append(total_vol)
+        self._bar_ts.append(bar_ts)
+        self._ofi.append(ofi)
+        self._returns.append(ret)
+        self._signed_vol.append(buy_vol - sell_vol)
+        self._abs_imb.append(abs(buy_vol - sell_vol))
+        self._raw_imb.append(raw_imb)
+
+        # --- Update rolling sums ---
+        self._rs_ofi_30s.update(ofi)
+        self._rs_ofi_60s.update(ofi)
+        self._rs_ofi_300s.update(ofi)
+        self._rs_tc_30s.update(float(trade_count))
+        self._rs_tvol_30s.update(total_vol)
+        self._rs_svol_30s.update(buy_vol - sell_vol)
+        self._rs_absimb_500.update(abs(buy_vol - sell_vol))
+        self._rs_tvol_500.update(total_vol)
+        self._rv_vol_60s.update(ret)
+
+        # --- Compute raw L1 features for this bar ---
+        raw = np.zeros(15, dtype=np.float64)
+        raw[0] = raw_imb                                      # bbo_imbalance
+        raw[1] = ofi                                          # l1_ofi
+        raw[2] = self._rs_ofi_30s.value                       # l1_ofi_30s
+        raw[3] = self._rs_ofi_60s.value                       # l1_ofi_60s
+        raw[4] = self._rs_ofi_300s.value                      # l1_ofi_300s
+        raw[5] = (bid_px * ask_sz + ask_px * bid_sz) / safe_denom  # microprice
+        raw[6] = (ask_px - bid_px) / TICK_SIZE                # spread_ticks
+        raw[7] = self._rs_tc_30s.value / 30.0                 # trade_rate_30s
+        raw[8] = self._rs_tvol_30s.value / 30.0               # volume_rate_30s
+        raw[9] = self._rs_svol_30s.value / 30.0               # signed_flow_30s
+        raw[10] = self._rv_vol_60s.std                        # volatility_60s
+        # momentum_60s
+        if self.n_bars >= WIN_60S and mid > 0:
+            old_mid = self._mid[-(WIN_60S + 1)]  # mid from 600 bars ago
+            if old_mid > 0:
+                raw[11] = math.log(mid / old_mid)
+        # momentum_300s
+        if self.n_bars >= WIN_300S and mid > 0:
+            old_mid = self._mid[-(WIN_300S + 1)]  # mid from 3000 bars ago
+            if old_mid > 0:
+                raw[12] = math.log(mid / old_mid)
+        raw[13] = bid_sz / safe_denom                         # depth_ratio
+        # vpin_proxy
+        vpin_total = self._rs_tvol_500.value
+        if vpin_total > 0:
+            raw[14] = self._rs_absimb_500.value / vpin_total
+
+        # Replace NaN/inf
+        raw = np.nan_to_num(raw, nan=0.0, posinf=0.0, neginf=0.0)
+
+        # --- Expanding z-score (matches _causal_zscore in l1_features.py) ---
+        self._zs_sum += raw
+        self._zs_sq += raw ** 2
+        self._zs_count += 1
+
+        z = np.zeros(15, dtype=np.float32)
+        if self._zs_count >= Z_MIN_SAMPLES:
+            mean = self._zs_sum / self._zs_count
+            var = self._zs_sq / self._zs_count - mean ** 2
+            std = np.sqrt(np.maximum(var, 0.0))
+            std = np.maximum(std, 1e-8)
+            z = np.clip((raw - mean) / std, -10.0, 10.0).astype(np.float32)
+            self._ready = True
+
+        self._z_l1_current = z
+        self._z_l1_ofi.append(float(z[1]))  # store z-scored l1_ofi
+
+        self.n_bars += 1
+
+    def compute_features(self) -> Optional[np.ndarray]:
+        """
+        Compute 37 LGBM student features at the current bar.
+
+        Call this at stride points (every STRIDE=100 bars = 10 seconds).
+        Returns (37,) float32 array, or None if not enough data.
+        """
+        if not self._ready or self.n_bars < STRIDE:
+            return None
+
+        z = self._z_l1_current  # (15,) z-scored L1 features at current bar
+
+        # --- Compute 22 derived features ---
+        derived = np.zeros(22, dtype=np.float32)
+
+        # Helper: get last N values from z_l1_ofi as numpy array
+        def _z_ofi_tail(n):
+            buf = self._z_l1_ofi
+            k = min(n, len(buf))
+            return np.array(list(buf)[-k:], dtype=np.float64)
+
+        # Helper: sum of last N values from z_l1_ofi
+        def _z_ofi_sum(n):
+            arr = _z_ofi_tail(n)
+            return float(arr.sum()) if len(arr) > 0 else 0.0
+
+        # Helper: ofi_smooth(t) = sum of last STRIDE z-scored l1_ofi values
+        def _ofi_smooth_at(offset=0):
+            """ofi_smooth at (current_bar - offset)."""
+            buf = self._z_l1_ofi
+            k = len(buf)
+            end = k - offset
+            start = max(0, end - STRIDE)
+            if end <= 0 or start >= end:
+                return 0.0
+            return sum(list(buf)[start:end])
+
+        # Alphabetical order (must match DERIVED_NAMES):
+
+        # 0: flow_x_spread = z_signed_flow * z_spread
+        derived[0] = z[9] * z[6]
+
+        # 1: imb_300b = rolling_mean(raw_imb, 300) at current bar
+        raw_imb_arr = np.array(list(self._raw_imb)[-300:], dtype=np.float64)
+        derived[1] = float(raw_imb_arr.mean()) if len(raw_imb_arr) > 0 else 0.0
+
+        # 2: imb_50b = rolling_mean(raw_imb, 50) at current bar
+        raw_imb_50 = np.array(list(self._raw_imb)[-50:], dtype=np.float64)
+        derived[2] = float(raw_imb_50.mean()) if len(raw_imb_50) > 0 else 0.0
+
+        # 3: imb_x_mom300 = z_bbo_imb * z_mom_300s
+        derived[3] = z[0] * z[12]
+
+        # 4: imb_x_mom60 = z_bbo_imb * z_mom_60s
+        derived[4] = z[0] * z[11]
+
+        # 5: log_ofi = log(z_depth_ratio / (1 - z_depth_ratio))
+        safe_dr = np.clip(z[13], 0.01, 0.99)
+        derived[5] = float(np.log(safe_dr / (1.0 - safe_dr)))
+
+        # 6: ofi_10b = rolling_sum(z_l1_ofi, 10)
+        derived[6] = _z_ofi_sum(10)
+
+        # 7: ofi_50b = rolling_sum(z_l1_ofi, 50)
+        derived[7] = _z_ofi_sum(50)
+
+        # 8: ofi_accel = ofi_smooth(t) - ofi_smooth(t - STRIDE)
+        os_cur = _ofi_smooth_at(0)
+        os_prev = _ofi_smooth_at(STRIDE)
+        derived[8] = os_cur - os_prev
+
+        # 9: ofi_accel2 = ofi_accel(t) - ofi_accel(t - STRIDE)
+        os_prev2 = _ofi_smooth_at(2 * STRIDE)
+        accel_cur = os_cur - os_prev
+        accel_prev = os_prev - os_prev2
+        derived[9] = accel_cur - accel_prev
+
+        # 10: ofi_lag1 = ofi_smooth at (t - STRIDE)
+        derived[10] = os_prev
+
+        # 11: ofi_lag2 = ofi_smooth at (t - 2*STRIDE)
+        derived[11] = os_prev2
+
+        # 12: ofi_lag5 = ofi_smooth at (t - 5*STRIDE)
+        derived[12] = _ofi_smooth_at(5 * STRIDE)
+
+        # 13: ofi_momentum = ofi_short(300) - ofi_long(3000)/10
+        ofi_short = _z_ofi_sum(300)
+        ofi_long = _z_ofi_sum(3000)
+        derived[13] = ofi_short - ofi_long / 10.0
+
+        # 14: ofi_roll_skew = rolling skewness of z_l1_ofi over 300 bars
+        z_ofi_300 = _z_ofi_tail(300)
+        if len(z_ofi_300) >= 3:
+            mu = z_ofi_300.mean()
+            sd = z_ofi_300.std()
+            if sd > 1e-10:
+                derived[14] = float(np.mean(((z_ofi_300 - mu) / max(sd, 1e-10)) ** 3))
+
+        # 15: ofi_roll_std = rolling std of z_l1_ofi over 300 bars
+        if len(z_ofi_300) >= 2:
+            derived[15] = float(z_ofi_300.std())
+
+        # 16: ofi_x_vol = z_l1_ofi * z_volatility_60s
+        derived[16] = z[1] * z[10]
+
+        # 17: rth_frac
+        ts = self._bar_ts[-1]
+        sec_of_day = (ts % (86400 * 10**9)) / 10**9
+        rth_frac = np.clip(
+            (sec_of_day - RTH_START_UTC_SECS) / RTH_DURATION_SECS, 0.0, 1.0
+        )
+        derived[17] = float(rth_frac)
+
+        # 18: tod_cos
+        derived[18] = float(np.cos(2.0 * np.pi * rth_frac))
+
+        # 19: tod_sin
+        derived[19] = float(np.sin(2.0 * np.pi * rth_frac))
+
+        # 20: urgency = z_spread * z_bbo_imb
+        derived[20] = z[6] * z[0]
+
+        # 21: vpin_x_vol = z_vpin * z_volatility_60s
+        derived[21] = z[14] * z[10]
+
+        # Replace NaN/inf
+        derived = np.nan_to_num(derived, nan=0.0, posinf=10.0, neginf=-10.0)
+
+        # --- Combine: 15 L1 base + 22 derived = 37 features ---
+        features = np.concatenate([z, derived]).astype(np.float32)
+        return features
+
+    @property
+    def current_mid(self) -> float:
+        return self._mid[-1] if self._mid else 0.0
+
+
+# ===========================================================================
+# Trading Logic
+# ===========================================================================
+class TradingState:
+    """
+    Threshold + hold period trading logic. Python is the brain.
+
+    Two-phase entry:
+      1. evaluate() sets desired_position (pending entry) — does NOT set position
+      2. Every bar, if pending, Python sends signal to NT8
+      3. When NT8 confirms fill (pos_10 matches), confirm_fill() sets position + hold timer
+    """
+
+    def __init__(self, threshold: float = 0.07):
+        self.threshold = threshold
+
+        # Confirmed position (only set after NT8 fills)
+        self.position = 0           # -1, 0, +1
+        self.pos_exit_bar = 0       # bar index when position expires
+        self.cum_pnl = 0.0          # session cumulative PnL (ticks)
+        self.n_trades = 0           # session trade count
+        self.entry_mid = 0.0        # entry price (from fill confirmation)
+        self.entry_bar = 0          # entry bar index
+
+        # Cooldown: no re-entry until this bar (matches backtest lockout)
+        self.cooldown_until = 0
+
+        # Pending entry (spam signal to NT8 until filled)
+        self.desired_position = 0   # what the model wants: -1, 0, +1
+        self.latest_score = 0.5
+        self.latest_conf = 0.0
+
+    def reset_session(self):
+        self.position = 0
+        self.pos_exit_bar = 0
+        self.cum_pnl = 0.0
+        self.n_trades = 0
+        self.entry_mid = 0.0
+        self.entry_bar = 0
+        self.cooldown_until = 0
+        self.desired_position = 0
+        self.latest_score = 0.5
+        self.latest_conf = 0.0
+
+    def confirm_fill(self, bar_idx: int, mid: float):
+        """Called when NT8 confirms our pending entry was filled."""
+        self.position = self.desired_position
+        self.entry_mid = mid
+        self.entry_bar = bar_idx
+        self.pos_exit_bar = bar_idx + HOLD_BARS
+        self.n_trades += 1
+        side = "LONG" if self.position == 1 else "SHORT"
+        log.info(
+            f"FILL CONFIRMED {side} | bar={bar_idx} mid={mid:.2f} | "
+            f"hold until bar {self.pos_exit_bar} | trade #{self.n_trades}"
+        )
+
+    @property
+    def has_pending_entry(self) -> bool:
+        """True if we want to enter but NT8 hasn't filled yet."""
+        return self.desired_position != 0 and self.position == 0
+
+    def evaluate(self, bar_idx: int, score: float, mid: float) -> dict:
+        """
+        Evaluate trading decision at a stride point.
+        Sets desired_position for new entries but does NOT set position
+        (wait for NT8 fill confirmation via confirm_fill).
+        """
+        self.latest_score = score
+        conf = abs(score - 0.5)
+        self.latest_conf = conf
+
+        result = {
+            "enter": None,       # "LONG", "SHORT", or None
+            "exit": False,       # True if should exit
+            "score": round(float(score), 4),
+            "conf": round(float(conf), 4),
+            "position": self.position,
+            "cum_pnl": round(self.cum_pnl, 1),
+            "n_trades": self.n_trades,
+        }
+
+        # Guard: reject degenerate scores (features collapsed to zero)
+        if score <= 0.001 or score >= 0.999:
+            self.desired_position = 0
+            return result
+
+        # Check if current position should be exited (hold expired)
+        if self.position != 0 and bar_idx >= self.pos_exit_bar:
+            if mid > 0 and self.entry_mid > 0:
+                raw_pnl = self.position * (mid - self.entry_mid) / TICK_SIZE
+                net_pnl = raw_pnl - COST_TICKS
+                self.cum_pnl += net_pnl
+                result["close_pnl"] = round(net_pnl, 1)
+            self.position = 0
+            self.desired_position = 0
+            self.cooldown_until = bar_idx + HOLD_BARS  # lockout after normal exit
+            result["exit"] = True
+
+        # Skip first 30s (3000 bars) for feature warmup
+        if bar_idx < WIN_300S:
+            self.desired_position = 0
+            return result
+
+        # In confirmed position? Hold, can't enter new one
+        if self.position != 0:
+            self.desired_position = self.position
+            return result
+
+        # Cooldown lockout — matches backtest behavior
+        if bar_idx < self.cooldown_until:
+            self.desired_position = 0
+            return result
+
+        # Pending entry exists? Check if signal still valid
+        if self.desired_position != 0:
+            new_dir = 1 if score > 0.5 else -1
+            if conf < self.threshold or new_dir != self.desired_position:
+                # Signal died or flipped — cancel pending
+                log.info(
+                    f"Pending entry cancelled: conf={conf:.4f} "
+                    f"dir={new_dir} vs pending={self.desired_position}"
+                )
+                self.desired_position = 0
+                # Fall through to maybe enter new direction
+            else:
+                # Still valid, keep spamming (handled by _process_bar)
+                return result
+
+        # Check signal for new entry
+        if conf < self.threshold:
+            self.desired_position = 0
+            return result
+
+        # New pending entry — spam signal until NT8 fills
+        direction = 1 if score > 0.5 else -1
+        self.desired_position = direction
+
+        side = "LONG" if direction == 1 else "SHORT"
+        result["enter"] = side
+        log.info(
+            f"ENTRY SIGNAL {side} | bar={bar_idx} score={score:.4f} "
+            f"conf={conf:.4f} mid={mid:.2f} | spamming until filled..."
+        )
+        return result
+
+
+# ===========================================================================
+# NQ LGBM Server
+# ===========================================================================
+class NQLGBMServer:
+    """
+    NT8-fed LGBM inference server.
+
+    Threading model:
+      - Single TCP server thread handles NT8 connection
+      - NT8 sends 100ms bars, Python computes features + LGBM + trading
+      - Response sent synchronously (< 5ms latency)
+    """
+
+    def __init__(
+        self,
+        model_path: str,
+        threshold: float = 0.07,
+        host: str = TCP_HOST,
+        port: int = TCP_PORT,
+    ):
+        import lightgbm as lgb
+
+        self.host = host
+        self.port = port
+
+        # Load LGBM model
+        self.model = lgb.Booster(model_file=model_path)
+        n_features = self.model.num_feature()
+        log.info(f"Loaded LGBM model: {model_path} ({n_features} features)")
+        if n_features != 37:
+            log.warning(f"Expected 37 features, got {n_features}")
+
+        # Feature engine + trading state
+        self.engine = StreamingFeatureEngine()
+        self.trading = TradingState(threshold=threshold)
+
+        # Session tracking
+        self.running = False
+
+        log.info(f"Server initialized: threshold={threshold}, port={port}")
+
+    def _make_response(self, decision: dict, latency_ms: float) -> dict:
+        """Build response JSON for NT8."""
+        enter = decision.get("enter")  # "LONG", "SHORT", or None
+
+        return {
+            # Entry/exit signals for NT8
+            "signal": enter is not None,
+            "direction": 1 if enter == "LONG" else (-1 if enter == "SHORT" else 0),
+            "enter_10": enter,
+            "exit_10": decision.get("exit", False),
+
+            # Diagnostic info
+            "score": decision.get("score", 0.0),
+            "conf": decision.get("conf", 0.0),
+            "trading_ok": True,
+            "warmup": False,
+            "latency_ms": round(latency_ms, 1),
+            "bar": self.engine.n_bars,
+            "position": self.trading.position,
+            "cum_pnl": round(self.trading.cum_pnl, 1),
+            "n_trades": self.trading.n_trades,
+        }
+
+    def _warmup_response(self) -> dict:
+        return {
+            "signal": False,
+            "direction": 0,
+            "enter_10": None,
+            "exit_10": False,
+            "score": 0.0,
+            "conf": 0.0,
+            "trading_ok": False,
+            "warmup": True,
+            "latency_ms": 0.0,
+            "bar": 0,
+            "position": 0,
+            "cum_pnl": 0.0,
+            "n_trades": 0,
+        }
+
+    # -------------------------------------------------------------------
+    # TCP Server — NT8 sends bars, Python computes and responds
+    # -------------------------------------------------------------------
+    def run_live(self):
+        """Run TCP server. NT8 sends 100ms bars, we respond with signals."""
+        self.running = True
+
+        server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        server.bind((self.host, self.port))
+        server.listen(5)
+        server.settimeout(1.0)
+
+        log.info("=" * 60)
+        log.info(f"NQ LGBM Server LIVE (NT8 feed mode)")
+        log.info(f"Threshold: {self.trading.threshold}")
+        log.info(f"Hold: {HOLD_BARS} bars ({HOLD_BARS/10:.0f}s)")
+        log.info(f"Decision rate: every {STRIDE} bars ({STRIDE/10:.0f}s)")
+        log.info(f"TCP: {self.host}:{self.port}")
+        log.info(f"Waiting for NT8 connection...")
+        log.info("=" * 60)
+
+        while self.running:
+            try:
+                conn, addr = server.accept()
+                log.info(f"NT8 client connected: {addr}")
+                self._handle_nt8_client(conn, addr)
+            except socket.timeout:
+                continue
+            except KeyboardInterrupt:
+                log.info("Shutting down...")
+                break
+            except Exception as e:
+                log.error(f"TCP accept error: {e}")
+
+        server.close()
+        self.running = False
+        self._print_session_report()
+        log.info("TCP server stopped")
+
+    def _handle_nt8_client(self, conn: socket.socket, addr):
+        """Handle one NT8 client connection."""
+        buffer = ""
+        try:
+            while self.running:
+                data = conn.recv(TCP_BUFFER)
+                if not data:
+                    break
+
+                buffer += data.decode("utf-8")
+                while "\n" in buffer:
+                    line, buffer = buffer.split("\n", 1)
+                    line = line.strip()
+                    if not line:
+                        continue
+
+                    try:
+                        msg = json.loads(line)
+                        cmd = msg.get("cmd", "")
+
+                        # --- Reset command: new session ---
+                        if cmd == "reset":
+                            log.info("Reset command received - new session")
+                            self.engine.reset_session()
+                            self.trading.reset_session()
+                            conn.sendall(
+                                (json.dumps({"ack": True, "cmd": "reset"}) + "\n").encode("utf-8")
+                            )
+                            continue
+
+                        # --- Shutdown command ---
+                        if cmd == "shutdown":
+                            log.info("Shutdown command received")
+                            self._print_session_report()
+                            conn.sendall(
+                                (json.dumps({"ack": True, "cmd": "shutdown"}) + "\n").encode("utf-8")
+                            )
+                            continue
+
+                        # --- Heartbeat ---
+                        if msg.get("type") == "heartbeat":
+                            conn.sendall(
+                                (json.dumps({"ack": True}) + "\n").encode("utf-8")
+                            )
+                            continue
+
+                        # --- Bar data from NT8: the main path ---
+                        if cmd == "bar_predict":
+                            response = self._process_bar(msg)
+                            conn.sendall(
+                                (json.dumps(response) + "\n").encode("utf-8")
+                            )
+                            continue
+
+                        # Unknown command
+                        log.warning(f"Unknown message: {cmd or msg}")
+                        conn.sendall(
+                            (json.dumps({"error": f"unknown cmd: {cmd}"}) + "\n").encode("utf-8")
+                        )
+
+                    except json.JSONDecodeError as e:
+                        conn.sendall(
+                            (json.dumps({"error": f"JSON: {e}"}) + "\n").encode("utf-8")
+                        )
+                    except Exception as e:
+                        log.error(f"Processing error: {e}", exc_info=True)
+                        conn.sendall(
+                            (json.dumps({"error": str(e)}) + "\n").encode("utf-8")
+                        )
+        except (ConnectionResetError, BrokenPipeError):
+            pass
+        finally:
+            conn.close()
+            log.info(f"NT8 client disconnected: {addr}")
+
+    def _process_bar(self, msg: dict) -> dict:
+        """
+        Process one 100ms bar from NT8.
+
+        NT8 sends:
+            ts, bid_px, ask_px, bid_sz, ask_sz,
+            trade_count, buy_volume, sell_volume,
+            pos_10, close_10_pnl, session_pnl
+
+        Returns response dict with signal/direction/exit.
+        """
+        t0 = time_mod.perf_counter()
+
+        # Extract bar data
+        bid_px = msg.get("bid_px", 0.0)
+        ask_px = msg.get("ask_px", 0.0)
+        bid_sz = msg.get("bid_sz", 0)
+        ask_sz = msg.get("ask_sz", 0)
+        buy_vol = msg.get("buy_volume", 0.0)
+        sell_vol = msg.get("sell_volume", 0.0)
+        trade_count = msg.get("trade_count", 0)
+        ts = msg.get("ts", 0)
+
+        # Position reconciliation from NT8
+        actual_pos = msg.get("pos_10", 0)
+        close_pnl = msg.get("close_10_pnl", 0.0)
+
+        # If NT8 reports a closed position (emergency stop, session close, etc.)
+        if close_pnl != 0.0:
+            self.trading.cum_pnl += close_pnl
+            self.trading.position = 0
+            self.trading.desired_position = 0
+            log.info(f"NT8 closed position: PnL={close_pnl:+.1f}t")
+
+        # Verbose logging while pending entry — includes NT8 debug state
+        if self.trading.has_pending_entry:
+            if self.engine.n_bars % 10 == 0:  # every 10 bars = 1s
+                dbg_inpos = msg.get("dbg_inpos", "?")
+                dbg_deferred = msg.get("dbg_deferred", "?")
+                dbg_mktpos = msg.get("dbg_mktpos", "?")
+                dbg_signals = msg.get("dbg_signals", "?")
+                dbg_trades = msg.get("dbg_trades", "?")
+                log.info(
+                    f"[PENDING] bar={self.engine.n_bars} pos_10={actual_pos} desired={self.trading.desired_position} "
+                    f"| NT8: inpos={dbg_inpos} deferred={dbg_deferred} mktpos={dbg_mktpos} signals={dbg_signals} trades={dbg_trades}"
+                )
+
+        # Fill confirmation: NT8 filled our pending entry
+        if self.trading.has_pending_entry and actual_pos == self.trading.desired_position:
+            mid = (bid_px + ask_px) / 2.0 if bid_px > 0 and ask_px > 0 else 0.0
+            log.info(f"FILL CONFIRMED: bar={self.engine.n_bars} dir={self.trading.desired_position} mid={mid:.2f}")
+            self.trading.confirm_fill(self.engine.n_bars, mid)
+
+        # NT8 went flat while we had a confirmed position (emergency stop, etc.)
+        if actual_pos == 0 and self.trading.position != 0:
+            log.warning(
+                f"Position closed externally: Python had {self.trading.position}, "
+                f"NT8 is flat. Syncing to flat. Cooldown {HOLD_BARS} bars."
+            )
+            self.trading.position = 0
+            self.trading.desired_position = 0
+            self.trading.cooldown_until = self.engine.n_bars + HOLD_BARS
+
+        # Skip invalid bars
+        if bid_px <= 0 or ask_px <= 0:
+            return self._warmup_response()
+
+        # Feed bar into feature engine
+        self.engine.add_bar(
+            bid_px=bid_px, ask_px=ask_px,
+            bid_sz=bid_sz, ask_sz=ask_sz,
+            buy_vol=buy_vol, sell_vol=sell_vol,
+            trade_count=trade_count, bar_ts=ts,
+        )
+
+        # Only compute features at stride points
+        if self.engine.n_bars % STRIDE != 0:
+            latency_ms = (time_mod.perf_counter() - t0) * 1000.0
+            # Spam entry signal every bar while pending
+            pending = self.trading.has_pending_entry
+            dp = self.trading.desired_position
+            return {
+                "signal": pending,
+                "direction": dp if pending else 0,
+                "enter_10": ("LONG" if dp == 1 else "SHORT") if pending else None,
+                "exit_10": False,
+                "score": self.trading.latest_score,
+                "conf": self.trading.latest_conf,
+                "trading_ok": self.engine._ready,
+                "warmup": not self.engine._ready,
+                "latency_ms": round(latency_ms, 1),
+                "bar": self.engine.n_bars,
+                "position": self.trading.position,
+                "cum_pnl": round(self.trading.cum_pnl, 1),
+                "n_trades": self.trading.n_trades,
+            }
+
+        # --- Stride point: compute features + LGBM ---
+        features = self.engine.compute_features()
+        if features is None:
+            return self._warmup_response()
+
+        # Run LGBM prediction
+        score = float(np.clip(self.model.predict(features.reshape(1, -1))[0], 0, 1))
+
+        # Evaluate trading decision
+        decision = self.trading.evaluate(
+            bar_idx=self.engine.n_bars,
+            score=score,
+            mid=self.engine.current_mid,
+        )
+
+        latency_ms = (time_mod.perf_counter() - t0) * 1000.0
+
+        # Periodic logging (every 60s = 6 stride points)
+        if self.engine.n_bars % (STRIDE * 6) == 0:
+            log.info(
+                f"[bar {self.engine.n_bars:6d}] "
+                f"score={score:.4f} conf={abs(score-0.5):.4f} "
+                f"pos={self.trading.position} "
+                f"pnl={self.trading.cum_pnl:+.1f}t "
+                f"trades={self.trading.n_trades} "
+                f"mid={self.engine.current_mid:.2f} "
+                f"latency={latency_ms:.1f}ms"
+            )
+
+        return self._make_response(decision, latency_ms)
+
+    # -------------------------------------------------------------------
+    # Backtest Mode (uses existing .npz files)
+    # -------------------------------------------------------------------
+    def run_backtest(self, data_dir: str = ""):
+        """Run backtest using pre-computed .npz files."""
+        if not data_dir:
+            data_dir = str(REPO_ROOT / "data" / "processed" / "npz_100ms")
+
+        data_path = Path(data_dir)
+        npz_files = sorted(data_path.glob("*.npz"))
+        if not npz_files:
+            log.error(f"No .npz files in {data_dir}")
+            return
+
+        log.info("=" * 70)
+        log.info(f"BACKTEST MODE: {len(npz_files)} days from {data_dir}")
+        log.info(f"Threshold: {self.trading.threshold}")
+        log.info(f"Hold: {HOLD_BARS} bars ({HOLD_BARS/10:.0f}s)")
+        log.info(f"Cost: {COST_TICKS} ticks RT")
+        log.info("=" * 70)
+
+        all_trades = []
+        t_total = time_mod.time()
+
+        for npz_path in npz_files:
+            t0 = time_mod.time()
+            date_str = npz_path.stem
+
+            # Reset for new day
+            self.engine.reset_session()
+            self.trading.reset_session()
+
+            # Load data
+            data = dict(np.load(str(npz_path), allow_pickle=True))
+            mid = data["mid"]
+            n = len(mid)
+
+            bar_ts = data.get("bar_ts", np.arange(n, dtype=np.int64) * NS_100MS)
+
+            # Feed bars one at a time (streaming simulation)
+            day_trades = []
+            for i in range(n):
+                self.engine.add_bar(
+                    bid_px=float(data["bid_px"][i]),
+                    ask_px=float(data["ask_px"][i]),
+                    bid_sz=float(data["bid_sz"][i]),
+                    ask_sz=float(data["ask_sz"][i]),
+                    buy_vol=float(data["buy_volume"][i]),
+                    sell_vol=float(data["sell_volume"][i]),
+                    trade_count=float(data["trade_count"][i]),
+                    bar_ts=int(bar_ts[i]),
+                )
+
+                # Decision at stride points
+                if (i + 1) % STRIDE == 0:
+                    features = self.engine.compute_features()
+                    if features is None:
+                        continue
+
+                    score = float(np.clip(
+                        self.model.predict(features.reshape(1, -1))[0], 0, 1
+                    ))
+
+                    decision = self.trading.evaluate(
+                        bar_idx=self.engine.n_bars,
+                        score=score,
+                        mid=self.engine.current_mid,
+                    )
+
+                    if decision.get("enter"):
+                        day_trades.append({
+                            "date": date_str,
+                            "bar": self.engine.n_bars,
+                            "direction": 1 if decision["enter"] == "LONG" else -1,
+                            "score": score,
+                            "conf": abs(score - 0.5),
+                            "entry_mid": self.engine.current_mid,
+                        })
+
+                    if decision.get("close_pnl") is not None and decision.get("exit"):
+                        if day_trades:
+                            day_trades[-1]["net_pnl"] = decision["close_pnl"]
+
+            # Close any open position at end of day
+            if self.trading.position != 0 and mid[-1] > 0 and self.trading.entry_mid > 0:
+                raw_pnl = self.trading.position * (mid[-1] - self.trading.entry_mid) / TICK_SIZE
+                net_pnl = raw_pnl - COST_TICKS
+                self.trading.cum_pnl += net_pnl
+                if day_trades and "net_pnl" not in day_trades[-1]:
+                    day_trades[-1]["net_pnl"] = net_pnl
+
+            elapsed = time_mod.time() - t0
+            n_trades = len(day_trades)
+            day_pnl = sum(t.get("net_pnl", 0) for t in day_trades)
+            print(
+                f"  {date_str}: {n_trades:3d} trades  "
+                f"PnL={day_pnl:+7.1f}t (${day_pnl*TICK_VALUE:+8.0f})  "
+                f"{elapsed:.0f}s"
+            )
+
+            all_trades.extend(day_trades)
+
+        # --- Summary ---
+        total_elapsed = time_mod.time() - t_total
+        print(f"\nTotal: {len(all_trades)} trades in {total_elapsed:.0f}s")
+        self._print_backtest_summary(all_trades)
+
+    def _print_backtest_summary(self, trades: list):
+        """Print backtest summary statistics."""
+        if not trades:
+            print("  No trades.")
+            return
+
+        pnls = np.array([t.get("net_pnl", 0.0) for t in trades])
+        n = len(pnls)
+        wins = (pnls > 0).mean()
+        w = pnls[pnls > 0].sum() if (pnls > 0).any() else 0
+        l = abs(pnls[pnls < 0].sum()) if (pnls < 0).any() else 0.01
+        pf = w / l
+
+        dates = sorted(set(t["date"] for t in trades))
+        n_days = len(dates)
+        days_positive = sum(
+            1 for d in dates
+            if sum(t.get("net_pnl", 0) for t in trades if t["date"] == d) > 0
+        )
+
+        confs = np.array([t["conf"] for t in trades])
+
+        print(f"\n{'='*70}")
+        print(f"  STREAMING BACKTEST RESULTS (thr={self.trading.threshold})")
+        print(f"{'='*70}")
+        print(f"  Trades:     {n} ({n/n_days:.1f}/day)")
+        print(f"  Total PnL:  {pnls.sum():+.1f} ticks (${pnls.sum()*TICK_VALUE:+,.0f})")
+        print(f"  Mean PnL:   {pnls.mean():+.1f} ticks/trade")
+        print(f"  Win Rate:   {wins:.0%}")
+        print(f"  Profit Factor: {pf:.2f}")
+        print(f"  Days+:      {days_positive}/{n_days}")
+        print(f"  Conf range: [{confs.min():.3f}, {confs.max():.3f}] mean={confs.mean():.3f}")
+        print(f"{'='*70}")
+
+        # Per-day breakdown
+        print(f"\n  Per-day breakdown:")
+        for d in dates:
+            day_pnls = np.array([t.get("net_pnl", 0) for t in trades if t["date"] == d])
+            dn = len(day_pnls)
+            dw = (day_pnls > 0).mean() if dn > 0 else 0
+            print(
+                f"    {d}: {dn:3d} trades  "
+                f"PnL={day_pnls.sum():+7.1f}t (${day_pnls.sum()*TICK_VALUE:+8.0f})  "
+                f"WR={dw:.0%}"
+            )
+
+    def _print_session_report(self):
+        """Print end-of-session report."""
+        log.info("=" * 60)
+        log.info(f"SESSION REPORT")
+        log.info(f"  Bars processed: {self.engine.n_bars}")
+        log.info(f"  Trades: {self.trading.n_trades}")
+        log.info(f"  PnL: {self.trading.cum_pnl:+.1f} ticks "
+                 f"(${self.trading.cum_pnl * TICK_VALUE:+,.0f})")
+        log.info("=" * 60)
+
+
+# ===========================================================================
+# CLI
+# ===========================================================================
+def main():
+    parser = argparse.ArgumentParser(
+        description="NQ LGBM Server (NT8 feed mode)",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument(
+        "--model", type=str,
+        default=str(REPO_ROOT / "_bundle" / "models" / "production" / "student_lgbm.txt"),
+        help="Path to LGBM model file",
+    )
+    parser.add_argument(
+        "--threshold", type=float, default=0.07,
+        help="Confidence threshold (|score - 0.5|). Default: 0.07",
+    )
+    parser.add_argument(
+        "--port", type=int, default=TCP_PORT,
+        help=f"TCP port for NT8 connection. Default: {TCP_PORT}",
+    )
+    parser.add_argument(
+        "--host", type=str, default=TCP_HOST,
+        help=f"TCP host. Default: {TCP_HOST}",
+    )
+    parser.add_argument(
+        "--backtest", action="store_true",
+        help="Run backtest on .npz files instead of live",
+    )
+    parser.add_argument(
+        "--data-dir", type=str, default="",
+        help="Directory with .npz files for backtest",
+    )
+    parser.add_argument(
+        "--log-level", type=str, default="INFO",
+        choices=["DEBUG", "INFO", "WARNING", "ERROR"],
+    )
+    args = parser.parse_args()
+
+    # Setup logging
+    logging.basicConfig(
+        level=getattr(logging, args.log_level),
+        format="%(asctime)s %(name)s %(levelname)s %(message)s",
+        datefmt="%H:%M:%S",
+    )
+
+    server = NQLGBMServer(
+        model_path=args.model,
+        threshold=args.threshold,
+        host=args.host,
+        port=args.port,
+    )
+
+    if args.backtest:
+        server.run_backtest(data_dir=args.data_dir)
+    else:
+        server.run_live()
+
+
+if __name__ == "__main__":
+    main()
